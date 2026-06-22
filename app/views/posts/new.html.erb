@@ -1,0 +1,7 @@
+<% content_for :title, "New post" %>
+
+<div class="mx-auto max-w-2xl">
+  <%= link_to "← Back to all posts", posts_path, class: "text-sm font-medium text-indigo-600 hover:text-indigo-500" %>
+  <h1 class="mt-4 mb-8 text-3xl font-bold tracking-tight text-gray-900">New post</h1>
+  <%= render "form", post: @post %>
+</div>

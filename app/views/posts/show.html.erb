@@ -1,0 +1,28 @@
+<% content_for :title, @post.title %>
+
+<article class="mx-auto max-w-2xl">
+  <%= link_to "← Back to all posts", posts_path, class: "text-sm font-medium text-indigo-600 hover:text-indigo-500" %>
+
+  <h1 class="mt-4 text-4xl font-bold tracking-tight text-gray-900"><%= @post.title %></h1>
+
+  <div class="mt-4 flex items-center gap-3 text-sm text-gray-500">
+    <span class="inline-flex h-9 w-9 items-center justify-center rounded-full bg-indigo-100 text-sm font-semibold text-indigo-700">
+      <%= @post.author.to_s.first&.upcase %>
+    </span>
+    <div>
+      <p class="font-medium text-gray-800"><%= @post.author %></p>
+      <time datetime="<%= @post.created_at&.iso8601 %>"><%= @post.created_at&.strftime("%B %-d, %Y") %></time>
+    </div>
+  </div>
+
+  <div class="prose prose-indigo mt-8 max-w-none text-gray-800 leading-relaxed">
+    <%= simple_format @post.body %>
+  </div>
+
+  <div class="mt-10 flex items-center gap-3 border-t border-gray-200 pt-6">
+    <%= link_to "Edit", edit_post_path(@post), class: "inline-flex items-center rounded-lg bg-gray-900 px-4 py-2 text-sm font-medium text-white hover:bg-gray-700 transition" %>
+    <%= button_to "Delete", @post, method: :delete,
+          form: { data: { turbo_confirm: "Delete this post?" } },
+          class: "inline-flex items-center rounded-lg bg-white px-4 py-2 text-sm font-medium text-red-600 ring-1 ring-red-200 hover:bg-red-50 transition" %>
+  </div>
+</article>
