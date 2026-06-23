@@ -1,0 +1,20 @@
+#!/usr/bin/env ruby
+# Runs the test suite by loading Minitest directly.
+#
+# On JRuby, `bin/rails test` and `rake test` fail in their in-process "prepare" step:
+# the Rails test runner re-loads config/application within the same process, and that
+# second Bundler.require trips a Zeitwerk implicit-namespace autoload in solid_queue
+# (`solid_queue/processes`) that JRuby does not resolve. Loading the tests directly
+# (a single boot) sidesteps that and runs cleanly.
+#
+# Usage:
+#   bin/test                      # all tests except system tests
+#   bin/test test/models/...      # specific files
+
+ENV["RAILS_ENV"] ||= "test"
+
+$LOAD_PATH.unshift File.expand_path("../test", __dir__)
+require "test_helper"
+
+files = ARGV.empty? ? Dir.glob("test/**/*_test.rb").reject { |f| f.start_with?("test/system/") } : ARGV
+files.each { |f| require File.expand_path(f) }

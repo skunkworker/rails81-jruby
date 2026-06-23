@@ -6,6 +6,12 @@ Rails.application.configure do
   # Make code changes take effect immediately without server restart.
   config.enable_reloading = true
 
+  # Use evented file watching (backed by the `listen` gem) for the code reloader
+  # AND Propshaft's per-request asset cache sweeper. The default polling
+  # FileUpdateChecker stat()s the entire asset tree on every request, which costs
+  # ~470ms on JRuby and runs twice per page (Propshaft middleware + before_action).
+  config.file_watcher = ActiveSupport::EventedFileUpdateChecker
+
   # Do not eager load code on boot.
   config.eager_load = false
 

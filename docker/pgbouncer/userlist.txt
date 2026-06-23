@@ -1,0 +1,2 @@
+; user "myapp" / password "myapp" as an md5 verifier: "md5" + md5(password + username).
+"myapp" "md5544fefa49e454958409346ffb74f6647"

@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+#
+# PgBouncer resilience simulation.
+#
+# Boots the production-like stack (Postgres behind PgBouncer, see docker-compose.yml),
+# starts a real Rails (Puma) instance connected through PgBouncer, hammers it with a
+# curl heartbeat, and meanwhile churns the pooled backend connections:
+#
+#   * PgBouncer admin  : RECONNECT + KILL/RESUME  (graceful pool recycle)
+#   * Postgres         : pg_terminate_backend(...) (hard drops, simulating a crash/failover)
+#
+# The app should keep serving (or recover within a beat) because PgBouncer transparently
+# re-establishes server connections and ActiveRecord reconnects dropped client connections.
+#
+# Usage:
+#   bin/pgbouncer_resilience [CHURN_SECONDS] [CHURN_INTERVAL]
+#       CHURN_SECONDS   total time to churn connections   (default 45)
+#       CHURN_INTERVAL  seconds between churn bursts       (default 5)
+#
+# Env knobs:
+#   PORT=3010        host port for the Rails server
+#   KEEP_STACK=1     leave docker-compose running on exit (default: tear it down)
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+CHURN_SECONDS="${1:-45}"
+CHURN_INTERVAL="${2:-5}"
+PORT="${PORT:-3010}"
+BASE_URL="http://127.0.0.1:${PORT}/"
+
+# --- App connects to Postgres *through* PgBouncer -----------------------------------------
+export RAILS_ENV="${RAILS_ENV:-development}"
+export DB_HOST=127.0.0.1
+export DB_PORT=6432
+export DB_USERNAME=myapp
+export DB_PASSWORD=myapp
+export DB_PREPARED_STATEMENTS=false   # required for PgBouncer transaction pooling
+[ -x /usr/libexec/java_home ] && export JAVA_HOME="$(/usr/libexec/java_home)"
+
+# Run Ruby through rbenv if present so .ruby-version (JRuby) is honored.
+if command -v rbenv >/dev/null 2>&1; then RUBY=(rbenv exec ruby); else RUBY=(ruby); fi
+# Compose CLI: prefer the v2 plugin, fall back to the standalone binary.
+if docker compose version >/dev/null 2>&1; then DC=(docker compose); else DC=(docker-compose); fi
+
+# Admin console reaches PgBouncer over TCP (md5 auth → needs PGPASSWORD). pg_terminate runs
+# against Postgres over the container's local socket (trust → no password needed).
+PSQL_ADMIN=("${DC[@]}" exec -T -e PGPASSWORD=myapp postgres psql "host=pgbouncer port=6432 user=myapp dbname=pgbouncer")
+PSQL_PG=("${DC[@]}" exec -T postgres psql -U myapp -d myapp_development -v ON_ERROR_STOP=0 -tAc)
+
+BEATS_FILE="$(mktemp -t pgb_beats.XXXXXX)"
+SERVER_PID=""
+HEARTBEAT_PID=""
+
+log() { printf '\033[1;36m[sim %s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+cleanup() {
+  log "tearing down…"
+  [ -n "$HEARTBEAT_PID" ] && kill "$HEARTBEAT_PID" 2>/dev/null || true
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  rm -f tmp/pids/server.pid 2>/dev/null || true
+  if [ "${KEEP_STACK:-0}" = "1" ]; then
+    log "KEEP_STACK=1 — leaving docker-compose up"
+  else
+    "${DC[@]}" down >/dev/null 2>&1 || true
+  fi
+  rm -f "$BEATS_FILE" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# --- 1. Native JDBC extension (JRuby) -----------------------------------------------------
+log "ensuring JDBC adapter extension is built…"
+"${RUBY[@]}" bin/build_jdbc_extension >/dev/null
+
+# --- 2. Bring up Postgres + PgBouncer -----------------------------------------------------
+log "starting Postgres + PgBouncer…"
+"${DC[@]}" up -d
+
+log "waiting for PgBouncer to accept connections…"
+for _ in $(seq 1 60); do
+  if "${PSQL_ADMIN[@]}" -c "SHOW VERSION;" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+"${PSQL_ADMIN[@]}" -tAc "SHOW VERSION;" 2>/dev/null | head -1 | sed 's/^/  /'
+
+# --- 3. Prepare the database (through PgBouncer) -------------------------------------------
+log "preparing database (db:prepare + seed) via PgBouncer…"
+"${RUBY[@]}" bin/rails db:prepare >/dev/null
+"${RUBY[@]}" bin/rails runner 'Rails.application.load_seed' >/dev/null
+
+# --- 4. Boot the Rails instance -----------------------------------------------------------
+log "booting Rails server on :${PORT} (connected via PgBouncer)…"
+rm -f tmp/pids/server.pid
+"${RUBY[@]}" bin/rails server -p "$PORT" -b 127.0.0.1 >log/pgbouncer_resilience.server.log 2>&1 &
+SERVER_PID=$!
+
+for _ in $(seq 1 90); do
+  code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$BASE_URL" 2>/dev/null || true)"
+  [ "$code" = "200" ] && break
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    log "server process died during boot — last log lines:"; tail -20 log/pgbouncer_resilience.server.log; exit 1
+  fi
+  sleep 1
+done
+log "server is up ($(curl -s -m 2 -o /dev/null -w '%{http_code}' "$BASE_URL"))"
+
+# --- 5. Heartbeat loop (background) -------------------------------------------------------
+(
+  while true; do
+    code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "$BASE_URL" 2>/dev/null || echo 000)"
+    echo "$code" >>"$BEATS_FILE"
+    sleep 1
+  done
+) &
+HEARTBEAT_PID=$!
+
+# --- 6. Churn the pooled connections ------------------------------------------------------
+log "churning backend connections for ${CHURN_SECONDS}s (every ${CHURN_INTERVAL}s)…"
+log "watch the heartbeat: each '.' below is a churn burst; the app should stay green."
+end=$((SECONDS + CHURN_SECONDS))
+burst=0
+while [ "$SECONDS" -lt "$end" ]; do
+  burst=$((burst + 1))
+
+  # Graceful: tell PgBouncer to recycle its server connections (and drop clients once).
+  "${PSQL_ADMIN[@]}" -c "RECONNECT;" -c "KILL myapp_development;" -c "RESUME myapp_development;" >/dev/null 2>&1 || true
+
+  # Hard: terminate the real Postgres backends PgBouncer is holding (crash/failover).
+  killed="$("${PSQL_PG[@]}" \
+    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname='myapp_development' AND pid <> pg_backend_pid();" \
+    2>/dev/null | tr -d '[:space:]')"
+
+  recent="$(tail -n "$CHURN_INTERVAL" "$BEATS_FILE" 2>/dev/null | tr '\n' ' ')"
+  log "burst #${burst}: RECONNECT+KILL, terminated ${killed:-0} backend(s) | recent beats: ${recent}"
+
+  sleep "$CHURN_INTERVAL"
+done
+
+# --- 7. Summary ---------------------------------------------------------------------------
+kill "$HEARTBEAT_PID" 2>/dev/null || true; HEARTBEAT_PID=""
+sleep 1
+final="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "$BASE_URL" 2>/dev/null || echo 000)"
+
+total="$(wc -l <"$BEATS_FILE" | tr -d ' ')"
+ok="$(grep -c '^200$' "$BEATS_FILE" 2>/dev/null || true)"; ok="${ok:-0}"
+bad=$((total - ok))
+
+echo
+log "==================== RESULT ===================="
+log " heartbeats:        ${total}"
+log " succeeded (200):   ${ok}"
+log " failed (non-200):  ${bad}"
+log " final request:     ${final}"
+log " server-side pools after churn:"
+"${PSQL_ADMIN[@]}" -c "SHOW POOLS;" 2>&1 | grep -E 'database|myapp|pgbouncer' | sed 's/^/    /'
+log "================================================"
+
+if [ "$final" = "200" ] && [ "$ok" -gt 0 ]; then
+  log "PASS — app stayed available through connection churn."
+  exit 0
+else
+  log "FAIL — app did not recover (final=${final})."
+  exit 1
+fi

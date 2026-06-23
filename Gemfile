@@ -6,8 +6,16 @@ gem "rails", "~> 8.1.3"
 gem "propshaft"
 # Use Tailwind CSS [https://github.com/rails/tailwindcss-rails]
 gem "tailwindcss-rails"
-# Use pg as the database for Active Record
-gem "pg", "~> 1.5"
+# Use the ActiveRecord JDBC adapter (JRuby) for PostgreSQL.
+# Sourced from the skunkworker fork's v81 branch (Rails 8.1 support) instead of the
+# mainline gem. The glob pulls the base gem (root) and the postgres adapter (subdir),
+# while jdbc-postgres (the JDBC driver) resolves from RubyGems.
+git "https://github.com/skunkworker/activerecord-jdbc-adapter.git",
+    branch: "v81",
+    glob: "{,activerecord-jdbcpostgresql-adapter/}*.gemspec" do
+  gem "activerecord-jdbc-adapter", require: "arjdbc"
+  gem "activerecord-jdbcpostgresql-adapter", require: false
+end
 # Use the Puma web server [https://github.com/puma/puma]
 gem "puma", ">= 5.0"
 # Use JavaScript with ESM import maps [https://github.com/rails/importmap-rails]
@@ -34,10 +42,13 @@ gem "solid_cable"
 gem "bootsnap", require: false
 
 # Deploy this application anywhere as a Docker container [https://kamal-deploy.org]
-gem "kamal", require: false
+# Kamal pulls in native SSH gems (bcrypt_pbkdf, ed25519) that don't build on JRuby;
+# it's a standalone deploy CLI, so run it from an MRI Ruby instead.
+gem "kamal", require: false, platforms: %i[ mri windows ]
 
 # Add HTTP asset caching/compression and X-Sendfile acceleration to Puma [https://github.com/basecamp/thruster/]
-gem "thruster", require: false
+# Thruster ships native binaries with no JRuby (java platform) build, so limit it to MRI.
+gem "thruster", require: false, platforms: %i[ mri windows ]
 
 # Use Active Storage variants [https://guides.rubyonrails.org/active_storage_overview.html#transforming-images]
 gem "image_processing", "~> 1.2"
@@ -59,6 +70,12 @@ end
 group :development do
   # Use console on exceptions pages [https://github.com/rails/web-console]
   gem "web-console"
+
+  # Evented file watching so Rails' code reloader and Propshaft's asset cache
+  # sweeper use ActiveSupport::EventedFileUpdateChecker (O(1) flag check) instead
+  # of the polling FileUpdateChecker, whose per-request stat() of the whole asset
+  # tree costs ~470ms on JRuby. See config/environments/development.rb.
+  gem "listen"
 end
 
 group :test do

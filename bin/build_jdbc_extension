@@ -1,0 +1,25 @@
+#!/usr/bin/env ruby
+# Builds the native Java extension (adapter_java.jar) for activerecord-jdbc-adapter.
+#
+# We source the adapter from the skunkworker fork's v81 branch via a Git source in the
+# Gemfile. Unlike the released `-java` gem, a Git checkout does NOT ship the precompiled
+# jar, so we compile it once here. Idempotent: it is a no-op if the jar already exists.
+#
+# Requires a JDK (javac + jar) on PATH; JRuby resolves Java automatically.
+require "bundler"
+
+spec = Bundler.load.specs.find { |s| s.name == "activerecord-jdbc-adapter" }
+abort "activerecord-jdbc-adapter not found in the bundle" unless spec
+
+jar = File.join(spec.full_gem_path, "lib", "arjdbc", "jdbc", "adapter_java.jar")
+
+if File.exist?(jar)
+  puts "arjdbc extension already built: #{jar}"
+  exit 0
+end
+
+puts "Building arjdbc native extension in #{spec.full_gem_path} ..."
+Dir.chdir(spec.full_gem_path) do
+  system("rake", "jar", exception: true)
+end
+puts "Built #{jar}"

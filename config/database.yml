@@ -14,8 +14,12 @@ default: &default
   # https://guides.rubyonrails.org/configuring.html#database-pooling
   pool: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
   host: <%= ENV.fetch("DB_HOST", "localhost") %>
+  port: <%= ENV.fetch("DB_PORT", 5432) %>
   username: <%= ENV.fetch("DB_USERNAME") { `whoami`.strip } %>
   password: <%= ENV["DB_PASSWORD"] %>
+  # Disable server-side prepared statements when running behind PgBouncer in
+  # transaction pooling mode (set DB_PREPARED_STATEMENTS=false). See docker-compose.yml.
+  prepared_statements: <%= ENV.fetch("DB_PREPARED_STATEMENTS", "true") != "false" %>
 
 development:
   <<: *default

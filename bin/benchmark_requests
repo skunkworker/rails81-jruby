@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+#
+# Back-to-back HTTP request benchmark for the JRuby/Puma stack.
+#
+# Boots a real Puma server with AGGRESSIVE JRuby JIT (invokedynamic on, every method
+# compiled on first call), warms it up, then fires N sequential requests and reports
+# the latency distribution. JRuby trades slow startup for fast steady state, so the
+# warmup phase is reported separately from the measured phase to make the JIT payoff
+# visible.
+#
+# Usage:
+#   bin/benchmark_requests [N] [PATH]
+#       N      measured requests after warmup   (default 500)
+#       PATH   request path                     (default /posts)
+#
+# Env knobs:
+#   PORT=3025          host port for the benchmark server
+#   WARMUP=100         requests fired (and discarded) before measuring, to warm the JIT
+#   JRUBY_OPTS=...     override the aggressive-JIT defaults below
+#   KEEP_SERVER=1      leave the server running on exit (default: stop it)
+#
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+N="${1:-500}"
+REQ_PATH="${2:-/posts}"
+PORT="${PORT:-3025}"
+WARMUP="${WARMUP:-100}"
+
+# --- Aggressive JIT -----------------------------------------------------------------------
+# JRuby compiler / JIT:
+#   compile.invokedynamic=true : optimize Ruby call sites via JVM invokedynamic
+#   invokedynamic.all=true     : use invokedynamic for everything (ivars, constants, handles…)
+#   compile.fastest=true       : enable all "mostly harmless" compiler optimizations
+#   jit.threshold=0            : JIT-compile every method on its first call (no interpret-first)
+#   jit.max=-1 / jit.maxsize=-1: no cap on how many methods, or how large a method, get compiled
+# JVM (passed through with -J):
+#   ReservedCodeCacheSize=512m : headroom — aggressive invokedynamic emits a LOT of compiled
+#                                code; a full code cache would silently stop the JIT
+#   +AlwaysPreTouch            : fault in the heap up front so GC page-touching doesn't add
+#                                jitter to the measured requests
+#
+# A pre-existing JRUBY_OPTS (e.g. from rbenv) often contains `--dev`/`--debug`, which DISABLE
+# the JIT for fast startup — the opposite of what we want here. So we strip those, keep any
+# inherited JVM/heap flags (-J-Xmx…), and force the aggressive flags last (last wins).
+# Set BENCH_JRUBY_OPTS to bypass this entirely and use an exact JRUBY_OPTS string.
+AGGRESSIVE_JIT="-Xcompile.invokedynamic=true -Xinvokedynamic.all=true -Xcompile.fastest=true -Xjit.threshold=0 -Xjit.max=-1 -Xjit.maxsize=-1 -J-XX:ReservedCodeCacheSize=512m -J-XX:+AlwaysPreTouch"
+INHERITED_OPTS="$(printf '%s' "${JRUBY_OPTS:-}" | sed -E 's/(^| )--dev($| )/ /g; s/(^| )--debug($| )/ /g')"
+export JRUBY_OPTS="${BENCH_JRUBY_OPTS:-${INHERITED_OPTS} ${AGGRESSIVE_JIT}}"
+
+[ -x /usr/libexec/java_home ] && export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home)}"
+export RAILS_ENV="${RAILS_ENV:-development}"
+
+BASE_URL="http://127.0.0.1:${PORT}"
+URL="${BASE_URL}${REQ_PATH}"
+TIMES_FILE="$(mktemp -t bench_times.XXXXXX)"
+SERVER_LOG="log/benchmark_requests.server.log"
+SERVER_PID=""
+
+log() { printf '\033[1;36m[bench]\033[0m %s\n' "$*"; }
+
+cleanup() {
+  if [ -n "$SERVER_PID" ] && [ "${KEEP_SERVER:-0}" != "1" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    rm -f tmp/pids/server.pid 2>/dev/null || true
+  fi
+  rm -f "$TIMES_FILE" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+if command -v rbenv >/dev/null 2>&1; then RUBY=(rbenv exec ruby); else RUBY=(ruby); fi
+
+log "JRUBY_OPTS: ${JRUBY_OPTS}"
+"${RUBY[@]}" -v 2>/dev/null | tail -1 | sed 's/^/  /'
+
+# --- Boot the server (slow under aggressive JIT — be patient) ------------------------------
+log "booting Puma on :${PORT} (aggressive JIT makes startup slow)…"
+rm -f tmp/pids/server.pid
+"${RUBY[@]}" bin/rails server -p "$PORT" -b 127.0.0.1 >"$SERVER_LOG" 2>&1 &
+SERVER_PID=$!
+
+booted=0
+for _ in $(seq 1 300); do
+  code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null || true)"
+  [ "$code" = "200" ] && { booted=1; break; }
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    log "server died during boot — last log lines:"; tail -20 "$SERVER_LOG"; exit 1
+  fi
+  sleep 1
+done
+[ "$booted" = "1" ] || { log "server never returned 200 at ${URL}"; tail -20 "$SERVER_LOG"; exit 1; }
+log "server up — GET ${REQ_PATH} → 200"
+
+# --- Capture the cold (first) request, then warm up ---------------------------------------
+cold="$(curl -s -m 10 -o /dev/null -w '%{time_total}' "$URL")"
+log "cold request: $(awk -v c="$cold" 'BEGIN{printf "%.1f", c*1000}')ms"
+
+log "warming up (${WARMUP} requests, discarded)…"
+for _ in $(seq 1 "$WARMUP"); do curl -s -m 10 -o /dev/null "$URL"; done
+
+# --- Measure N back-to-back requests ------------------------------------------------------
+log "measuring ${N} back-to-back requests to ${URL}…"
+: > "$TIMES_FILE"
+wall_start="$(date +%s.%N)"
+for _ in $(seq 1 "$N"); do
+  curl -s -m 10 -o /dev/null -w '%{time_total}\n' "$URL" >>"$TIMES_FILE"
+done
+wall_end="$(date +%s.%N)"
+
+# --- Report -------------------------------------------------------------------------------
+sort -n "$TIMES_FILE" | awk -v n="$N" -v wall="$(awk "BEGIN{print ${wall_end}-${wall_start}}")" '
+  { v[NR] = $1 * 1000 }   # seconds -> ms
+  function pct(p,   idx) { idx = int((p/100)*NR + 0.9999); if (idx < 1) idx = 1; if (idx > NR) idx = NR; return v[idx] }
+  END {
+    sum = 0; for (i = 1; i <= NR; i++) sum += v[i]
+    printf "\n\033[1;36m[bench]\033[0m ==================== RESULTS ====================\n"
+    printf "  requests   : %d\n", NR
+    printf "  wall clock : %.2fs   (%.1f req/s sequential)\n", wall, NR/wall
+    printf "  min        : %7.1f ms\n", v[1]
+    printf "  mean       : %7.1f ms\n", sum/NR
+    printf "  median     : %7.1f ms\n", pct(50)
+    printf "  p90        : %7.1f ms\n", pct(90)
+    printf "  p95        : %7.1f ms\n", pct(95)
+    printf "  p99        : %7.1f ms\n", pct(99)
+    printf "  max        : %7.1f ms\n", v[NR]
+    printf "\033[1;36m[bench]\033[0m =================================================\n"
+  }
+'

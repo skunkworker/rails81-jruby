@@ -3,53 +3,71 @@
 
 # This Dockerfile is designed for production, not development. Use with Kamal or build'n'run by hand:
 # docker build -t myapp .
-# docker run -d -p 80:80 -e RAILS_MASTER_KEY=<value from config/master.key> --name myapp myapp
+# docker run -d -p 80:3000 -e RAILS_MASTER_KEY=<value from config/master.key> --name myapp myapp
 
 # For a containerized dev environment, see Dev Containers: https://guides.rubyonrails.org/getting_started_with_devcontainer.html
 
-# Make sure RUBY_VERSION matches the Ruby version in .ruby-version
-ARG RUBY_VERSION=4.0.5
-FROM docker.io/library/ruby:$RUBY_VERSION-slim AS base
+# This app runs on JRuby. Java 21 matches the activerecord-jdbc-adapter (v81) requirement.
+ARG JRUBY_VERSION=10.0.6.0
+FROM jruby:${JRUBY_VERSION}-jre21 AS base
 
 # Rails app lives here
 WORKDIR /rails
 
-# Install base packages
+# Install base packages. libvips powers Active Storage variants; curl is handy for health checks.
+# No PostgreSQL client libraries are required — the JDBC driver (jdbc-postgres) ships the connector.
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y curl libjemalloc2 libvips postgresql-client && \
-    ln -s /usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so && \
+    apt-get install --no-install-recommends -y curl libvips && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
-# Set production environment variables and enable jemalloc for reduced memory usage and latency.
+# Set production environment
 ENV RAILS_ENV="production" \
     BUNDLE_DEPLOYMENT="1" \
     BUNDLE_PATH="/usr/local/bundle" \
-    BUNDLE_WITHOUT="development" \
-    LD_PRELOAD="/usr/local/lib/libjemalloc.so"
+    BUNDLE_WITHOUT="development"
 
-# Throw-away build stage to reduce size of final image
-FROM base AS build
+# Throw-away build stage to reduce size of final image.
+# Use the JDK image: compiling the activerecord-jdbc-adapter native extension needs javac/jar.
+FROM jruby:${JRUBY_VERSION}-jdk21 AS build
 
-# Install packages needed to build gems
+WORKDIR /rails
+
+ENV RAILS_ENV="production" \
+    BUNDLE_DEPLOYMENT="1" \
+    BUNDLE_PATH="/usr/local/bundle" \
+    BUNDLE_WITHOUT="development"
+
+# Install packages needed to build gems and to fetch the Git-sourced adapter (git).
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y build-essential git libpq-dev libvips libyaml-dev pkg-config && \
+    apt-get install --no-install-recommends -y build-essential curl git libvips libyaml-dev pkg-config && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
 # Install application gems
 COPY vendor/* ./vendor/
 COPY Gemfile Gemfile.lock ./
-
 RUN bundle install && \
-    rm -rf ~/.bundle/ "${BUNDLE_PATH}"/ruby/*/cache "${BUNDLE_PATH}"/ruby/*/bundler/gems/*/.git && \
-    # -j 1 disable parallel compilation to avoid a QEMU bug: https://github.com/rails/bootsnap/issues/495
-    bundle exec bootsnap precompile -j 1 --gemfile
+    rm -rf ~/.bundle/ "${BUNDLE_PATH}"/ruby/*/cache "${BUNDLE_PATH}"/ruby/*/bundler/gems/*/.git
 
 # Copy application code
 COPY . .
 
-# Precompile bootsnap code for faster boot times.
-# -j 1 disable parallel compilation to avoid a QEMU bug: https://github.com/rails/bootsnap/issues/495
-RUN bundle exec bootsnap precompile -j 1 app/ lib/
+# Compile the JDBC adapter's native Java extension. The Git checkout (skunkworker v81 fork)
+# does not ship the precompiled adapter_java.jar that the released -java gem would, so build it.
+RUN bin/build_jdbc_extension
+
+# tailwindcss-ruby ships no JRuby (java platform) binary, so install the standalone Tailwind CLI
+# and point tailwindcss-rails at it via TAILWINDCSS_INSTALL_DIR for assets:precompile.
+ARG TARGETARCH
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      arm64) TW_ARCH=arm64 ;; \
+      *)     TW_ARCH=x64 ;; \
+    esac; \
+    mkdir -p /usr/local/tailwindcss; \
+    curl -fsSL -o /usr/local/tailwindcss/tailwindcss \
+      "https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.1/tailwindcss-linux-${TW_ARCH}"; \
+    chmod +x /usr/local/tailwindcss/tailwindcss
+ENV TAILWINDCSS_INSTALL_DIR="/usr/local/tailwindcss"
 
 # Precompiling assets for production without requiring secret RAILS_MASTER_KEY
 RUN SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile
@@ -72,6 +90,6 @@ COPY --chown=rails:rails --from=build /rails /rails
 # Entrypoint prepares the database.
 ENTRYPOINT ["/rails/bin/docker-entrypoint"]
 
-# Start server via Thruster by default, this can be overwritten at runtime
-EXPOSE 80
-CMD ["./bin/thrust", "./bin/rails", "server"]
+# Start the Puma server by default (Thruster has no JRuby build); this can be overwritten at runtime.
+EXPOSE 3000
+CMD ["./bin/rails", "server"]
